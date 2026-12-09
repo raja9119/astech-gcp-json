@@ -1,0 +1,10 @@
+config.json
+__pycache__/
+*.py[cod]
+*.key.json
+*-key.json
+*.db
+*.db-wal
+*.db-shm
+.env
+data/
