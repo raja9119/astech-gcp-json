@@ -1037,10 +1037,13 @@ class ProvisionManager:
                         (
                             "has not been used in project" in msg_low
                             or "is disabled" in msg_low
+                            or _is_quota_project_permission_error(exc.message)
                             or exc.is_not_found()
                         )
                         and sa_attempt < len(sa_waits)
                     ):
+                        if _is_quota_project_permission_error(exc.message):
+                            self._grant_caller_service_usage_consumer(client, req.project_id, user_email)
                         time.sleep(sa_waits[sa_attempt])
                         continue
                     raise RuntimeError(f"Service account step failed: {exc.message}") from exc
