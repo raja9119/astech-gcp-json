@@ -87,12 +87,29 @@ _SUSPENDED_PROJECT_MARKERS: tuple[str, ...] = (
     "billing account is closed",
     "billing account for the owning project is disabled",
     "has billing disabled",
+    "billing must be enabled",
+    "delinquent",
+    "caller does not have permission",
+    "permission 'serviceusage",
 )
 
 
-def _is_project_suspended_error(message: str) -> bool:
+def _is_quota_project_permission_error(message: str) -> bool:
+    """Return True if X-Goog-User-Project failed due to missing serviceusage.services.use."""
+    low = (message or "").lower()
+    return (
+        "serviceusage.services.use" in low
+        or "serviceusageconsumer" in low
+        or "permission to use project" in low
+    )
+
+
+def _is_project_suspended_error(message: str, project_id: str = "") -> bool:
     """Return True if a GCP API error indicates the target project is suspended or unusable."""
     low = (message or "").lower()
+    if "has not been used in project" in low and project_id and project_id.lower() not in low:
+        # Failure came from the OAuth host project, not the user's target project.
+        return False
     return any(marker in low for marker in _SUSPENDED_PROJECT_MARKERS)
 
 
@@ -201,6 +218,7 @@ class ProvisionRequest:
     disable_org_policies: bool = True
     grant_roles: bool = True
     create_key: bool = True
+    key_count: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize request parameters."""
@@ -212,6 +230,7 @@ class ProvisionRequest:
             "disable_org_policies": self.disable_org_policies,
             "grant_roles": self.grant_roles,
             "create_key": self.create_key,
+            "key_count": self.key_count,
         }
 
 
@@ -305,8 +324,8 @@ class ProvisionManager:
         )
         self._lock = threading.RLock()
         self._jobs: dict[str, ProvisionJob] = {}
-        # Volatile RAM ONLY: (job_id, session_id) -> (filename, bytearray, expires_at).
-        self._ram_keys: dict[tuple[str, str], tuple[str, bytearray, float]] = {}
+        # Volatile RAM ONLY: (job_id, session_id) -> list of (filename, bytearray, expires_at).
+        self._ram_keys: dict[tuple[str, str], list[tuple[str, bytearray, float]]] = {}
         self._active_jobs = 0
         self._queued_jobs = 0
         self._agent_role_cache: tuple[str, str, float] | None = None
@@ -328,8 +347,8 @@ class ProvisionManager:
         """Zero-wipe any remaining volatile RAM keys and shut down the thread pool."""
         with self._lock:
             for key in list(self._ram_keys.keys()):
-                _, buf, _ = self._ram_keys.pop(key)
-                _zero_wipe_bytearray(buf)
+                for _, buf, _ in self._ram_keys.pop(key):
+                    _zero_wipe_bytearray(buf)
         self._executor.shutdown(wait=wait)
 
     def purge_session_keys(self, session_id: str | None) -> int:
@@ -340,18 +359,26 @@ class ProvisionManager:
         with self._lock:
             targets = [k for k in self._ram_keys if k[1] == session_id]
             for k in targets:
-                _, buf, _ = self._ram_keys.pop(k)
-                _zero_wipe_bytearray(buf)
-                removed += 1
+                for _, buf, _ in self._ram_keys.pop(k):
+                    _zero_wipe_bytearray(buf)
+                    removed += 1
         return removed
 
     def _prune_expired_ram_keys_locked(self) -> None:
         """Zero-wipe and remove any expired volatile RAM keys (caller holds ``_lock``)."""
         now = time.time()
-        expired = [k for k, (_, _, exp) in self._ram_keys.items() if exp <= now]
-        for k in expired:
-            _, buf, _ = self._ram_keys.pop(k)
-            _zero_wipe_bytearray(buf)
+        for k in list(self._ram_keys.keys()):
+            entries = self._ram_keys[k]
+            kept: list[tuple[str, bytearray, float]] = []
+            for filename, buf, exp in entries:
+                if exp <= now:
+                    _zero_wipe_bytearray(buf)
+                else:
+                    kept.append((filename, buf, exp))
+            if kept:
+                self._ram_keys[k] = kept
+            else:
+                self._ram_keys.pop(k, None)
 
     def _prune_expired_jobs_locked(self) -> None:
         """Evict finished jobs older than PROVISION_JOB_TTL_SECONDS from RAM (caller holds ``_lock``)."""
@@ -364,6 +391,21 @@ class ProvisionManager:
         for jid in stale:
             self._jobs.pop(jid, None)
 
+    def _store_ram_keys(
+        self,
+        job_id: str,
+        session_id: str,
+        items: list[tuple[str, bytes]],
+    ) -> None:
+        """Store multiple key payloads strictly in volatile RAM with short TTL."""
+        with self._lock:
+            self._prune_expired_ram_keys_locked()
+            exp = time.time() + KEY_TTL_SECONDS
+            self._ram_keys[(job_id, session_id)] = [
+                (filename, bytearray(key_bytes), exp)
+                for filename, key_bytes in items
+            ]
+
     def _store_ram_key(
         self,
         job_id: str,
@@ -372,13 +414,7 @@ class ProvisionManager:
         key_bytes: bytes,
     ) -> None:
         """Store key bytes strictly in volatile RAM as a mutable bytearray with short TTL."""
-        with self._lock:
-            self._prune_expired_ram_keys_locked()
-            self._ram_keys[(job_id, session_id)] = (
-                filename,
-                bytearray(key_bytes),
-                time.time() + KEY_TTL_SECONDS,
-            )
+        self._store_ram_keys(job_id, session_id, [(filename, key_bytes)])
 
     def start_job(
         self,
@@ -408,6 +444,7 @@ class ProvisionManager:
             disable_org_policies=req.disable_org_policies,
             grant_roles=req.grant_roles,
             create_key=req.create_key,
+            key_count=max(1, min(5, int(req.key_count or 1))),
         )
         job = ProvisionJob(
             job_id=job_id,
@@ -465,29 +502,37 @@ class ProvisionManager:
             "error": stored["error"],
         }
 
-    def pop_job_key(self, job_id: str, session_id: str) -> tuple[str, bytes] | None:
-        """Atomically pop, copy, and zero-wipe the volatile RAM key on first download."""
+    def pop_job_keys(self, job_id: str, session_id: str) -> list[tuple[str, bytes]]:
+        """Atomically pop, copy, and zero-wipe all volatile RAM keys for ``job_id``."""
         with self._lock:
             self._prune_expired_ram_keys_locked()
             job = self._jobs.get(job_id)
             if job is None or job.session_id != session_id or not job.key_ready:
-                return None
+                return []
 
-            entry = self._ram_keys.pop((job_id, session_id), None)
-            if entry is None:
-                return None
+            entries = self._ram_keys.pop((job_id, session_id), None)
+            if not entries:
+                return []
 
-            filename, buf, expires_at = entry
+            now = time.time()
+            results: list[tuple[str, bytes]] = []
             try:
-                if expires_at <= time.time():
-                    return None
-                payload = bytes(buf)
+                for filename, buf, expires_at in entries:
+                    if expires_at > now:
+                        results.append((filename, bytes(buf)))
             finally:
-                _zero_wipe_bytearray(buf)
+                for _, buf, _ in entries:
+                    _zero_wipe_bytearray(buf)
 
-            job.key_downloaded = True
-            self._persist_job_locked(job)
-            return filename, payload
+            if results:
+                job.key_downloaded = True
+                self._persist_job_locked(job)
+            return results
+
+    def pop_job_key(self, job_id: str, session_id: str) -> tuple[str, bytes] | None:
+        """Atomically pop, copy, and zero-wipe the volatile RAM key on first download."""
+        items = self.pop_job_keys(job_id, session_id)
+        return items[0] if items else None
 
     def get_job_key(self, job_id: str, session_id: str) -> tuple[str, bytes] | None:
         """Alias for ``pop_job_key`` enforcing burn-after-download semantics."""
@@ -564,19 +609,39 @@ class ProvisionManager:
             with self._lock:
                 self._active_jobs = max(0, self._active_jobs - 1)
 
+    def _build_sa_targets(self, req: ProvisionRequest) -> list[tuple[str, str]]:
+        """Return ``[(account_id, display_name), ...]`` for 1 or N distinct service accounts."""
+        count = max(1, min(5, int(req.key_count or 1)))
+        if count == 1:
+            return [(req.service_account_id, req.service_account_display_name)]
+        default_prefix = self._config.get_default_sa_prefix()
+        targets: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for idx in range(count):
+            while True:
+                candidate = sanitize_service_account_id(
+                    f"{default_prefix}-{idx + 1}-{secrets.token_hex(3)}",
+                    default_prefix,
+                )
+                if candidate not in seen:
+                    seen.add(candidate)
+                    break
+            targets.append((candidate, f"Auto Key #{idx + 1} ({candidate})"))
+        return targets
+
     def _run_demo_pipeline(self, job_id: str) -> None:
-        """Simulate the full 5-step pipeline with realistic outputs and simulated key."""
+        """Simulate the full 5-step pipeline with realistic outputs and simulated key(s)."""
         with self._lock:
             job = self._jobs[job_id]
             req = job.request
             session_id = job.session_id
 
-        if "@" in req.service_account_id:
-            sa_email = req.service_account_id
-            sa_file_prefix = req.service_account_id.split("@", 1)[0] or "sa"
-        else:
-            sa_email = f"{req.service_account_id}@{req.project_id}.iam.gserviceaccount.com"
-            sa_file_prefix = req.service_account_id
+        sa_targets = self._build_sa_targets(req)
+        sa_emails = [
+            sa_id if "@" in sa_id else f"{sa_id}@{req.project_id}.iam.gserviceaccount.com"
+            for sa_id, _ in sa_targets
+        ]
+        sa_email_summary = ", ".join(sa_emails)
 
         # Step 1: enable_apis
         self._update_step(
@@ -624,17 +689,17 @@ class ProvisionManager:
             job_id,
             "service_account",
             "running",
-            f"Creating service account {sa_email}...",
+            f"Creating {len(sa_emails)} service account(s)...",
         )
         time.sleep(0.35)
         with self._lock:
-            self._jobs[job_id].service_account_email = sa_email
+            self._jobs[job_id].service_account_email = sa_email_summary
             self._persist_job_locked(self._jobs[job_id])
         self._update_step(
             job_id,
             "service_account",
             "done",
-            f"Service account ready: {sa_email}",
+            f"Service account(s) ready: {sa_email_summary}",
         )
 
         # Step 4: iam_roles
@@ -670,7 +735,7 @@ class ProvisionManager:
                 job_id,
                 "iam_roles",
                 "done",
-                f"Granted {', '.join(r['role'] for r in resolved)} to {sa_email}",
+                f"Granted {', '.join(r['role'] for r in resolved)} to {len(sa_emails)} SA(s)",
             )
         else:
             self._update_step(
@@ -686,39 +751,46 @@ class ProvisionManager:
                 job_id,
                 "create_key",
                 "running",
-                f"Generating RSA-2048 JSON credentials key for {sa_email}...",
+                f"Generating {len(sa_emails)} RSA-2048 JSON credentials key(s)...",
             )
             time.sleep(0.35)
-            demo_key_payload = {
-                "_demo_note": (
-                    "SIMULATED DEMO KEY ONLY - Generated in Demo Mode. "
-                    "Not a real Google Cloud credential and cannot authenticate to GCP."
-                ),
-                "type": "service_account",
-                "project_id": req.project_id,
-                "private_key_id": f"demo-{secrets.token_hex(16)}",
-                "private_key": (
-                    "-----BEGIN PRIVATE KEY-----\n"
-                    "DEMO-MODE-SIMULATED-KEY-NOT-VALID-FOR-REAL-GCP-AUTH\n"
-                    "-----END PRIVATE KEY-----\n"
-                ),
-                "client_email": sa_email,
-                "client_id": f"100000{secrets.randbelow(899999999999999) + 100000000000000}",
-                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-                "token_uri": "https://oauth2.googleapis.com/token",
-                "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
-                "client_x509_cert_url": (
-                    "https://www.googleapis.com/robot/v1/metadata/x509/"
-                    + sa_email.replace("@", "%40")
-                ),
-                "universe_domain": "googleapis.com",
-            }
-            key_bytes = (json.dumps(demo_key_payload, indent=2) + "\n").encode("utf-8")
-            filename = f"{sa_file_prefix}-{req.project_id}-demo-key.json"
-            self._store_ram_key(job_id, session_id, filename, key_bytes)
+            staged_items: list[tuple[str, bytes]] = []
+            for sa_id, _ in sa_targets:
+                sa_email = sa_id if "@" in sa_id else f"{sa_id}@{req.project_id}.iam.gserviceaccount.com"
+                sa_file_prefix = (sa_id.split("@", 1)[0] if "@" in sa_id else sa_id) or "sa"
+                demo_key_payload = {
+                    "_demo_note": (
+                        "SIMULATED DEMO KEY ONLY - Generated in Demo Mode. "
+                        "Not a real Google Cloud credential and cannot authenticate to GCP."
+                    ),
+                    "type": "service_account",
+                    "project_id": req.project_id,
+                    "private_key_id": f"demo-{secrets.token_hex(16)}",
+                    "private_key": (
+                        "-----BEGIN PRIVATE KEY-----\n"
+                        "DEMO-MODE-SIMULATED-KEY-NOT-VALID-FOR-REAL-GCP-AUTH\n"
+                        "-----END PRIVATE KEY-----\n"
+                    ),
+                    "client_email": sa_email,
+                    "client_id": f"100000{secrets.randbelow(899999999999999) + 100000000000000}",
+                    "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                    "token_uri": "https://oauth2.googleapis.com/token",
+                    "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+                    "client_x509_cert_url": (
+                        "https://www.googleapis.com/robot/v1/metadata/x509/"
+                        + sa_email.replace("@", "%40")
+                    ),
+                    "universe_domain": "googleapis.com",
+                }
+                key_bytes = (json.dumps(demo_key_payload, indent=2) + "\n").encode("utf-8")
+                filename = f"{sa_file_prefix}-{req.project_id}-demo-key.json"
+                staged_items.append((filename, key_bytes))
+
+            self._store_ram_keys(job_id, session_id, staged_items)
+            filenames_str = ", ".join(name for name, _ in staged_items)
             with self._lock:
                 job_ref = self._jobs[job_id]
-                job_ref.key_filename = filename
+                job_ref.key_filename = filenames_str
                 job_ref.key_ready = True
                 job_ref.status = "completed"
                 self._persist_job_locked(job_ref)
@@ -726,7 +798,7 @@ class ProvisionManager:
                 job_id,
                 "create_key",
                 "done",
-                f"Simulated JSON key ready in volatile RAM ({filename}; burns on download).",
+                f"Simulated {len(staged_items)} JSON key(s) ready in volatile RAM ({filenames_str}; burns on delivery).",
             )
         else:
             with self._lock:
@@ -805,6 +877,7 @@ class ProvisionManager:
             disable_org_policies=req.disable_org_policies,
             grant_roles=req.grant_roles,
             create_key=req.create_key,
+            key_count=req.key_count,
         )
 
         with self._lock:
@@ -855,7 +928,7 @@ class ProvisionManager:
         try:
             self._execute_real_steps(job_id, session_id, client, req, user_email=user_email)
         except RuntimeError as exc:
-            if not _is_project_suspended_error(str(exc)):
+            if not _is_project_suspended_error(str(exc), project_id=req.project_id):
                 raise
             old_project_id = req.project_id
             req = self._create_fallback_project(
@@ -899,11 +972,14 @@ class ProvisionManager:
             api_detail = f"{prefix_note}All {len(REQUIRED_APIS)} required APIs were already enabled."
         self._update_step(job_id, "enable_apis", "done", api_detail)
 
-        # Attribute Org Policy, IAM, and CRM API quota/enablement to the user's target project
-        # rather than the OAuth/Firebase client's host project.
-        client.set_quota_project(req.project_id)
+        # Keep quota_project empty by default so newly created / org projects never fail with
+        # X-Goog-User-Project serviceUsageConsumer IAM propagation errors.
+        if os.environ.get("USE_TARGET_QUOTA_PROJECT", "").strip() == "1":
+            client.set_quota_project(req.project_id)
+        else:
+            client.set_quota_project("")
         if newly_enabled:
-            time.sleep(1.0)
+            time.sleep(2.0)
 
         # --------------------------------------------------------------
         # Step 2: Organization Policies (non-fatal warning if lacking policyAdmin)
@@ -925,53 +1001,65 @@ class ProvisionManager:
             )
 
         # --------------------------------------------------------------
-        # Step 3: Create or Reuse Service Account
+        # Step 3: Create or Reuse Service Account(s)
         # --------------------------------------------------------------
-        target_sa_display = (
-            req.service_account_id
-            if "@" in req.service_account_id
-            else f"{req.service_account_id}@{req.project_id}.iam.gserviceaccount.com"
-        )
+        sa_targets = self._build_sa_targets(req)
         self._update_step(
             job_id,
             "service_account",
             "running",
-            f"Creating or reusing service account {target_sa_display}...",
+            f"Creating or reusing {len(sa_targets)} service account(s) on {req.project_id}...",
         )
-        sa_obj: dict[str, Any] = {}
-        created_new = False
-        for sa_attempt in range(3):
-            try:
-                sa_obj, created_new = client.get_or_create_service_account(
-                    req.project_id,
-                    req.service_account_id,
-                    req.service_account_display_name,
-                )
-                break
-            except GcpApiError as exc:
-                msg_low = exc.message.lower()
-                if (
-                    ("has not been used in project" in msg_low or "is disabled" in msg_low)
-                    and sa_attempt < 2
-                ):
-                    time.sleep(3.0)
-                    continue
-                raise RuntimeError(f"Service account step failed: {exc.message}") from exc
+        sa_emails: list[str] = []
+        any_created = False
+        for sa_id, sa_display in sa_targets:
+            target_sa_display = (
+                sa_id
+                if "@" in sa_id
+                else f"{sa_id}@{req.project_id}.iam.gserviceaccount.com"
+            )
+            sa_obj: dict[str, Any] = {}
+            created_new = False
+            sa_waits = (3.0, 4.0, 5.0, 6.0)
+            for sa_attempt in range(len(sa_waits) + 1):
+                try:
+                    sa_obj, created_new = client.get_or_create_service_account(
+                        req.project_id,
+                        sa_id,
+                        sa_display,
+                    )
+                    break
+                except GcpApiError as exc:
+                    if self._handle_quota_project_error(client, req.project_id, user_email, exc):
+                        continue
+                    msg_low = exc.message.lower()
+                    if (
+                        (
+                            "has not been used in project" in msg_low
+                            or "is disabled" in msg_low
+                            or exc.is_not_found()
+                        )
+                        and sa_attempt < len(sa_waits)
+                    ):
+                        time.sleep(sa_waits[sa_attempt])
+                        continue
+                    raise RuntimeError(f"Service account step failed: {exc.message}") from exc
+            sa_emails.append(str(sa_obj.get("email") or target_sa_display))
+            any_created = any_created or created_new
 
-        sa_email = str(sa_obj.get("email") or target_sa_display)
+        sa_email_summary = ", ".join(sa_emails)
         with self._lock:
-            self._jobs[job_id].service_account_email = sa_email
+            self._jobs[job_id].service_account_email = sa_email_summary
             self._persist_job_locked(self._jobs[job_id])
 
-        action_word = "Created new" if created_new else "Reused existing"
         self._update_step(
             job_id,
             "service_account",
             "done",
-            f"{action_word} service account: {sa_email}",
+            f"Ready {len(sa_emails)} service account(s): {sa_email_summary}",
         )
 
-        if created_new:
+        if any_created:
             time.sleep(1.0)
 
         # --------------------------------------------------------------
@@ -982,9 +1070,9 @@ class ProvisionManager:
                 job_id,
                 "iam_roles",
                 "running",
-                "Resolving 'Agent Platform Administrator' and merging project IAM policy bindings...",
+                f"Resolving roles and granting IAM bindings for {len(sa_emails)} SA(s)...",
             )
-            resolved = self._step_iam_roles(client, req.project_id, sa_email)
+            resolved = self._step_iam_roles(client, req.project_id, sa_emails)
             with self._lock:
                 self._jobs[job_id].resolved_roles = resolved
                 self._persist_job_locked(self._jobs[job_id])
@@ -992,7 +1080,7 @@ class ProvisionManager:
                 job_id,
                 "iam_roles",
                 "done",
-                f"Granted {', '.join(r['role'] for r in resolved)} to {sa_email}",
+                f"Granted {', '.join(r['role'] for r in resolved)} to {len(sa_emails)} SA(s)",
             )
         else:
             self._update_step(
@@ -1003,26 +1091,27 @@ class ProvisionManager:
             )
 
         # --------------------------------------------------------------
-        # Step 5: Create Service Account Key
+        # Step 5: Create Service Account Key(s)
         # --------------------------------------------------------------
         if req.create_key:
             self._update_step(
                 job_id,
                 "create_key",
                 "running",
-                f"Generating RSA-2048 JSON credentials key for {sa_email}...",
+                f"Generating {len(sa_emails)} RSA-2048 JSON credentials key(s)...",
             )
-            key_bytes = self._create_key_with_retry(client, req.project_id, sa_email)
-            sa_file_prefix = (
-                req.service_account_id.split("@", 1)[0]
-                if "@" in req.service_account_id
-                else req.service_account_id
-            ) or "sa"
-            filename = f"{sa_file_prefix}-{req.project_id}-key.json"
-            self._store_ram_key(job_id, session_id, filename, key_bytes)
+            staged_items: list[tuple[str, bytes]] = []
+            for sa_email in sa_emails:
+                key_bytes = self._create_key_with_retry(client, req.project_id, sa_email)
+                sa_file_prefix = (sa_email.split("@", 1)[0] if "@" in sa_email else sa_email) or "sa"
+                filename = f"{sa_file_prefix}-{req.project_id}-key.json"
+                staged_items.append((filename, key_bytes))
+
+            self._store_ram_keys(job_id, session_id, staged_items)
+            filenames_str = ", ".join(name for name, _ in staged_items)
             with self._lock:
                 job_ref = self._jobs[job_id]
-                job_ref.key_filename = filename
+                job_ref.key_filename = filenames_str
                 job_ref.key_ready = True
                 job_ref.status = "completed"
                 self._persist_job_locked(job_ref)
@@ -1030,7 +1119,7 @@ class ProvisionManager:
                 job_id,
                 "create_key",
                 "done",
-                f"JSON key staged in volatile RAM ({filename}; burns on download).",
+                f"{len(staged_items)} JSON key(s) staged in volatile RAM ({filenames_str}; burns on delivery).",
             )
         else:
             with self._lock:
@@ -1043,6 +1132,65 @@ class ProvisionManager:
                 "skipped",
                 "Skipped key creation per user configuration.",
             )
+
+    def _grant_caller_service_usage_consumer(
+        self,
+        client: GcpClient,
+        project_id: str,
+        user_email: str,
+    ) -> bool:
+        """Best-effort grant ``roles/serviceusage.serviceUsageConsumer`` to ``user_email`` on ``project_id``."""
+        if not project_id or not user_email:
+            return False
+        member = f"user:{user_email.strip()}"
+        role_name = ROLE_SERVICE_USAGE_CONSUMER
+        prev_quota = client._quota_project
+        client.set_quota_project("")
+        try:
+            policy = client.get_project_iam_policy(project_id)
+            updated_policy = copy.deepcopy(policy)
+            bindings = updated_policy.setdefault("bindings", [])
+            if not isinstance(bindings, list):
+                bindings = []
+                updated_policy["bindings"] = bindings
+
+            matched = None
+            for b in bindings:
+                if isinstance(b, dict) and b.get("role") == role_name and not b.get("condition"):
+                    matched = b
+                    break
+            if matched is not None:
+                members = matched.setdefault("members", [])
+                if member in members:
+                    return False
+                members.append(member)
+            else:
+                bindings.append({"role": role_name, "members": [member]})
+
+            client.set_project_iam_policy(project_id, updated_policy)
+            return True
+        except GcpApiError:
+            return False
+        finally:
+            client.set_quota_project(prev_quota)
+
+    def _handle_quota_project_error(
+        self,
+        client: GcpClient,
+        project_id: str,
+        user_email: str,
+        exc: GcpApiError,
+    ) -> bool:
+        """If ``exc`` is an X-Goog-User-Project permission error, clear quota_project and retry."""
+        if not _is_quota_project_permission_error(exc.message):
+            return False
+        if not client._quota_project:
+            return False
+        self._grant_caller_service_usage_consumer(client, project_id, user_email)
+        # Fall back to the OAuth host project quota so freshly created projects aren't blocked
+        # by X-Goog-User-Project IAM propagation delays.
+        client.set_quota_project("")
+        return True
 
     def _grant_org_policy_admin_on_org(
         self,
@@ -1104,6 +1252,11 @@ class ProvisionManager:
             try:
                 return parent, client.list_constraints(parent), None
             except GcpApiError as exc:
+                if self._handle_quota_project_error(client, req.project_id, user_email, exc):
+                    try:
+                        return parent, client.list_constraints(parent), None
+                    except GcpApiError as retry_exc:
+                        return parent, None, retry_exc
                 return parent, None, exc
 
         if len(parents_to_list) > 1:
@@ -1144,6 +1297,14 @@ class ProvisionManager:
                     updated.append(short_name)
                 return
             except GcpApiError as exc:
+                if self._handle_quota_project_error(client, req.project_id, user_email, exc):
+                    try:
+                        client.set_policy_enforce_false(project_parent, short_name)
+                        with state_lock:
+                            updated.append(short_name)
+                        return
+                    except GcpApiError as retry_exc:
+                        exc = retry_exc
                 msg_low = exc.message.lower()
                 if "has not been used in project" in msg_low or "is disabled" in msg_low:
                     time.sleep(2.0)
@@ -1263,9 +1424,11 @@ class ProvisionManager:
         self,
         client: GcpClient,
         project_id: str,
-        sa_email: str,
+        sa_emails: str | list[str],
     ) -> list[dict[str, str]]:
         """Resolve the 3 required roles and merge them into the project's IAM policy."""
+        email_list = [sa_emails] if isinstance(sa_emails, str) else list(sa_emails)
+        members_to_add = [f"serviceAccount:{email}" for email in email_list if email]
         agent_role = ROLE_AGENT_PLATFORM_FALLBACK
         agent_source = "fallback"
         now_ts = time.time()
@@ -1316,7 +1479,6 @@ class ProvisionManager:
             },
         ]
 
-        member = f"serviceAccount:{sa_email}"
         target_roles = [item["role"] for item in resolved]
 
         for attempt in range(3):
@@ -1342,17 +1504,20 @@ class ProvisionManager:
 
                     if matched_binding is not None:
                         members = matched_binding.setdefault("members", [])
-                        if member not in members:
-                            members.append(member)
-                            changed = True
+                        for member in members_to_add:
+                            if member not in members:
+                                members.append(member)
+                                changed = True
                     else:
-                        bindings.append({"role": role_name, "members": [member]})
+                        bindings.append({"role": role_name, "members": list(members_to_add)})
                         changed = True
 
                 if changed:
                     client.set_project_iam_policy(project_id, updated_policy)
                 return resolved
             except GcpApiError as exc:
+                if self._handle_quota_project_error(client, project_id, "", exc):
+                    continue
                 if exc.status_code in (400, 404, 409) and attempt < 2:
                     time.sleep(2.0)
                     continue
@@ -1386,6 +1551,8 @@ class ProvisionManager:
                     raise RuntimeError("GCP IAM returned key payload that is not a JSON object.")
                 return key_bytes
             except GcpApiError as exc:
+                if self._handle_quota_project_error(client, project_id, "", exc):
+                    continue
                 msg_low = exc.message.lower()
                 is_policy_propagation = (
                     exc.status_code == 412
